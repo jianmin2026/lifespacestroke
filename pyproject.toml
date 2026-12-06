@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lifespacestroke"
+version = "1.0.0"
+description = "Open-source offline clinical assessment, Webber conical profiling, and leakage-controlled risk prediction toolkit for post-stroke life-space mobility"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    {name = "Jianmin Xu", email = "2024120103@stu.immu.edu.cn"},
+    {name = "ZhenNing Cheng", email = "ZhenNing2046@gmail.com"},
+    {name = "Yanling Chen", email = "yling202612@163.com"},
+]
+keywords = ["life-space mobility", "stroke rehabilitation", "geriatric nursing", "clinical decision support", "risk prediction", "LSA"]
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scipy>=1.10",
+    "scikit-learn>=1.3",
+    "matplotlib>=3.7",
+    "cryptography>=41.0",
+]
+
+[project.scripts]
+lifespacestroke = "lifespacestroke.cli:main"
+lifespacestroke-app = "lifespacestroke.webapp:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

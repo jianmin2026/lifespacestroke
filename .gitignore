@@ -1,0 +1,9 @@
+.demo_db/
+__pycache__/
+*.pyc
+*.db
+*.db.key
+*.egg-info/
+reproduced_outputs/
+.pytest_cache/
+.DS_Store

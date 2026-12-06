@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+title: "lifespacestroke: Post-stroke life-space mobility clinical assessment, Webber conical profiling, and leakage-controlled risk prediction toolkit"
+message: "If you use this software in clinical research or teaching, please cite it using the metadata below."
+type: software
+version: "1.0.0"
+date-released: "2026-12-06"
+license: MIT
+repository-code: "https://github.com/jianmin2026/lifespacestroke"
+authors:
+  - family-names: Xu
+    given-names: Jianmin
+    email: "2024120103@stu.immu.edu.cn"
+    orcid: "https://orcid.org/0009-0009-1258-7850"
+    affiliation: "School of Nursing, Inner Mongolia Medical University, Hohhot, China"
+  - family-names: Cheng
+    given-names: ZhenNing
+    email: "ZhenNing2046@gmail.com"
+    orcid: "https://orcid.org/0009-0001-8224-9197"
+    affiliation: "aSSIST University, Seoul, South Korea"
+  - family-names: Chen
+    given-names: Yanling
+    affiliation: "Department of Medical Development, The Affiliated Hospital of Inner Mongolia Medical University, Hohhot, China"
+    email: "yling202612@163.com"
+keywords:
+  - life-space mobility
+  - stroke rehabilitation
+  - geriatric nursing
+  - clinical decision support
+  - risk prediction
