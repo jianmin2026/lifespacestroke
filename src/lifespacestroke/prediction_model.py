@@ -162,6 +162,11 @@ def _lr_reg(c_value: float) -> Dict[str, float]:
     return {"C": float(c_value)}
 
 
+def _l1_solver() -> str:
+    """Use newton-cd on scikit-learn>=1.10 (where liblinear is deprecated) and liblinear earlier."""
+    return "newton-cd" if "alpha" in signature(LogisticRegression).parameters else "liblinear"
+
+
 def _calibration_slope_intercept(y_true: np.ndarray, y_prob: np.ndarray) -> Tuple[float, float]:
     p_clip = np.clip(y_prob, 1e-6, 1.0 - 1e-6)
     lp = np.log(p_clip / (1.0 - p_clip)).reshape(-1, 1)
@@ -325,7 +330,7 @@ def fit_and_validate_model(
     lasso_pipe = Pipeline([
         ("scaler", StandardScaler()),
         ("lasso", LogisticRegressionCV(
-            cv=cv, solver="liblinear",
+            cv=cv, solver=_l1_solver(),
             scoring="roc_auc", max_iter=2000, random_state=random_state, **l1_options,
         )),
     ])
@@ -695,7 +700,7 @@ def _benchmark_estimators(random_state: int) -> dict:
             ("model", estimator),
         ])
 
-    logistic = LogisticRegression(solver="liblinear", max_iter=3000, random_state=random_state)
+    logistic = LogisticRegression(solver=_l1_solver(), max_iter=3000, random_state=random_state)
     lr_params = signature(LogisticRegression).parameters
     penalty = lr_params.get("penalty")
     regularization = (
