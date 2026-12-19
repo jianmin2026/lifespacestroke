@@ -7,3 +7,4 @@ __pycache__/
 reproduced_outputs/
 .pytest_cache/
 .DS_Store
+verification/.mpl/

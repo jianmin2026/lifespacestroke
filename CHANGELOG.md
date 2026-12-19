@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.1] - 2026-12-19
+### Added
+- Comprehensive developer documentation in `docs/API_REFERENCE.md` (full Python API & 9-command CLI reference) and `docs/TESTING_AND_VERIFICATION.md` (100-test breakdown, CI matrix, and independent verification summary).
+- Reproducible independent verification suite in `verification/`: Python vs. independent R cross-engine numerical equivalence checks (240 boundary clinical records + shifted recalibration cohort; 57/57 passing), 100-replicate Monte Carlo preprocessing/patient-ID data-leakage and Steyerberg recalibration simulations, and computational scalability + adversarial PII screening benchmarks.
+- Neutral figure-reproduction entrypoint `examples/reproduce_figures.py` (retaining `examples/reproduce_softwarex_figures.py` as a thin backward-compatible wrapper).
+- Live GitHub Actions CI, automated test suite, cross-engine verification, and Zenodo Concept DOI badges in `README.md`.
+
+### Changed
+- Updated CI workflow (`.github/workflows/ci.yml`) to execute `examples/reproduce_figures.py` and keep full compatibility across Python 3.10–3.12 and `scikit-learn` 1.3.2 to current releases.
+
 ## [1.0.0] - 2026-12-05
 ### Added
 - Deterministic scoring engine for seven geriatric stroke follow-up instruments: LSA-C (0–120 with LSA-M/E/I sub-indices, configurable `<=60` vs `<60` restriction threshold, exact boundary-60 flagging, and longitudinal MCID `-5` / local preset `-10` decline alerts), Barthel Index (BI), Timed Up-and-Go (TUG `>=15 s`), education-stratified MMSE (`<=17`/`<=20`/`<=24`), reverse-scored GDS-15, indoor/outdoor MFES, and three-subscale SSRS, plus range-checked batch CSV quality control.

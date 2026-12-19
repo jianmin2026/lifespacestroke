@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "lifespacestroke: Post-stroke life-space mobility clinical assessment, Webber conical profiling, and leakage-controlled risk prediction toolkit"
 message: "If you use this software in clinical research or teaching, please cite it using the metadata below."
 type: software
-version: "1.0.0"
-date-released: "2026-12-06"
+version: "1.0.1"
+date-released: "2026-12-19"
 license: MIT
 repository-code: "https://github.com/jianmin2026/lifespacestroke"
 authors:
