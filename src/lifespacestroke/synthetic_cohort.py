@@ -1,7 +1,7 @@
 """Clinically calibrated synthetic benchmark cohort generator matching the thesis study protocol.
 
 Generates 450 community-dwelling older stroke survivors (enrolled Oct 2025 - May 2026) with all
-22 protocol variables, 7 clinical instruments, realistic ~65% LSA-C <= 60 restriction prevalence,
+22 protocol variables, 7 clinical instruments, ~65% LSA-C <= 60 restriction prevalence,
 and mild missingness for reproducible software verification and tutorial demonstrations.
 Clearly labeled as synthetic benchmark data (not real patient records).
 """
@@ -11,7 +11,7 @@ import pandas as pd
 
 
 def generate_demo_cohort(n: int = 450, seed: int = 2026) -> pd.DataFrame:
-    """Generate a realistic synthetic geriatric stroke life-space benchmark dataset."""
+    """Generate a deterministic synthetic cohort for software testing and demonstration."""
     rng = np.random.default_rng(seed)
 
     dates = pd.date_range("2025-10-01", "2026-05-31", periods=n)
@@ -90,7 +90,7 @@ def generate_demo_cohort(n: int = 450, seed: int = 2026) -> pd.DataFrame:
         "lsa_restricted": lsa_restricted,
     })
 
-    # Inject mild realistic clinical missingness (~3%) into non-outcome predictors to demonstrate safe imputation
+    # Inject mild clinical missingness (~3%) into non-outcome predictors to demonstrate safe imputation
     for col in ("tug", "mfes", "ssrs", "monthly_income"):
         miss_idx = rng.choice(n, size=max(1, int(n * 0.03)), replace=False)
         df.loc[miss_idx, col] = np.nan

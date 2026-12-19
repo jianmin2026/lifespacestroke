@@ -1,10 +1,16 @@
 # Changelog
 
+## [1.0.2] - 2026-12-19
+- Isolate imputation and scaling within inner folds, reject outcome-derived predictors, stratify repeated patients and report temporal fallback accurately.
+- Reject shared identifiers and duplicate model rows across recalibration cohorts. Report calibration-in-the-large and expected/observed ratios.
+- Verify existing audit databases read-only and exclude visits saved during demo sessions from default exports.
+- Correct EPV examples and scenario selection flags. Refresh R checks, Monte Carlo uncertainty estimates, paired improvement counts and figures.
+
 ## [1.0.1] - 2026-12-19
 ### Added
 - Comprehensive developer documentation in `docs/API_REFERENCE.md` (full Python API & 9-command CLI reference) and `docs/TESTING_AND_VERIFICATION.md` (100-test breakdown, CI matrix, and independent verification summary).
 - Reproducible independent verification suite in `verification/`: Python vs. independent R cross-engine numerical equivalence checks (240 boundary clinical records + shifted recalibration cohort; 57/57 passing), 100-replicate Monte Carlo preprocessing/patient-ID data-leakage and Steyerberg recalibration simulations, and computational scalability + adversarial PII screening benchmarks.
-- Neutral figure-reproduction entrypoint `examples/reproduce_figures.py` (retaining `examples/reproduce_softwarex_figures.py` as a thin backward-compatible wrapper).
+- Neutral figure-reproduction entrypoint `examples/reproduce_figures.py`.
 - Live GitHub Actions CI, automated test suite, cross-engine verification, and Zenodo Concept DOI badges in `README.md`.
 
 ### Changed

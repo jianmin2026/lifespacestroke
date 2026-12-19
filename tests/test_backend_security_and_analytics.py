@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import base64
+import errno
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 from hashlib import pbkdf2_hmac, sha256
-from http.client import HTTPResponse
+from http.client import HTTPConnection, HTTPResponse
 from http.server import HTTPServer
 from io import StringIO
 import json
@@ -43,7 +44,7 @@ from lifespacestroke import (
     score_cohort_dataframe, score_patient_record, simulate_rehab_interventions,
     validate_no_pii, validate_study_id, verify_password,
 )
-from lifespacestroke.prediction_model import DEFAULT_PREDICTORS
+from lifespacestroke.prediction_model import DEFAULT_PREDICTORS, estimate_sample_size
 from lifespacestroke.webapp import MAX_REQUEST_BODY_BYTES, AppState, handle_api_request, make_handler, run_server
 
 
@@ -233,6 +234,25 @@ class RepositoryTests(unittest.TestCase):
             study_id, visit_date, "Scheduled visit", record, scored, build_webber_profile(scored),
             predict_individual_risk(FEATURES, BUNDLE), NURSE,
         )
+
+    def test_readonly_audit_never_reports_a_stale_wal_snapshot(self):
+        with closing(sqlite3.connect(self.path)) as writer:
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("PRAGMA user_version=1")
+            writer.commit()
+            self.assertGreater(Path(str(self.path) + "-wal").stat().st_size, 0)
+            with self.assertRaisesRegex(sqlite3.OperationalError, "checkpoint"):
+                ClinicalRepository.verify_audit_file(self.path)
+        self.assertTrue(ClinicalRepository.verify_audit_file(self.path)["valid"])
+
+    def test_demo_mode_persists_visit_flag_when_reopened_without_demo(self):
+        self.save_visit(68)
+        self.repo = ClinicalRepository(self.path, master_key=KEY, demo_mode=True)
+        self.save_visit(52, "2026-06-01")
+        reopened = ClinicalRepository(self.path, master_key=KEY)
+        visits = reopened.get_patient_trajectory("CASE-01", RESEARCHER)["visits"]
+        self.assertEqual([v["is_demo"] for v in visits], [0, 1])
+        self.assertEqual(reopened.export_deidentified_cohort_df(RESEARCHER).lsa_total.tolist(), [68])
 
     def test_concurrent_initialization_shares_key_and_seeds_users_once(self):
         path = self.path.with_name("concurrent.db")
@@ -618,7 +638,7 @@ class AnalyticsTests(unittest.TestCase):
             self.assertEqual(set(metrics), {
                 "auc", "brier", "calibration_intercept", "calibration_slope", "hosmer_lemeshow_chi2",
                 "hosmer_lemeshow_p", "mean_predicted_risk", "observed_prevalence",
-                "evaluation_scope", "n_samples", "n_events",
+                "evaluation_scope", "n_samples", "n_events", "citl", "eo_ratio",
             })
         json.dumps(result, allow_nan=False)
 
@@ -693,6 +713,85 @@ class AnalyticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independently"):
             benchmark_prediction_models(df, predictors=("age", "lsa_total"))
 
+    def test_direct_outcome_leakage_is_rejected_before_screening(self):
+        df = generate_demo_cohort(100).rename(columns={"lsa_restricted": "target"})
+        for feature in ("target", "lsa_total", "lsa_restricted", "lsa_restricted_lt60", "lsa_boundary_60"):
+            with self.subTest(feature=feature), self.assertRaisesRegex(ValueError, "independently"):
+                fit_and_validate_model(df, "target", ["bi", "tug", feature])
+
+    def test_inner_preprocessing_fits_only_inner_training_rows(self):
+        df = generate_demo_cohort(100)
+        df["marker"] = np.arange(len(df), dtype=float)
+        df.loc[::4, "bi"] = np.nan
+        imputed, scaled = [], []
+        fit_imputer, fit_scaler = SimpleImputer.fit, StandardScaler.fit
+
+        def impute(obj, X, y=None):
+            imputed.append(X.copy())
+            return fit_imputer(obj, X, y)
+
+        def scale(obj, X, y=None, **kwargs):
+            scaled.append(np.asarray(X).copy())
+            return fit_scaler(obj, X, y, **kwargs)
+
+        with patch.object(SimpleImputer, "fit", impute), patch.object(StandardScaler, "fit", scale):
+            fit_and_validate_model(df, "lsa_restricted", ["marker", "bi", "tug"], n_bootstrap=1)
+        self.assertEqual([len(x) for x in imputed], [56]*5 + [70])
+        self.assertEqual([len(x) for x in scaled], [56]*5 + [70, 70])
+        for raw, x in zip(imputed, scaled):
+            np.testing.assert_allclose(x, raw.fillna(raw.median()).to_numpy())
+            self.assertTrue(set(raw.index) <= set(range(70)))
+        np.testing.assert_array_equal(np.bincount(np.concatenate([x.index for x in imputed[:-1]])), [4]*70)
+
+    def test_temporal_fallback_reports_actual_mode_and_patient_verification(self):
+        df = generate_demo_cohort(120)
+        for frame in (df.drop(columns="enrollment_date"), df.assign(enrollment_date="bad"),
+                      df.assign(enrollment_date="2026-01-01"), df.rename(columns={"patient_id": "study_id"})):
+            b = fit_and_validate_model(frame, "lsa_restricted", DEFAULT_PREDICTORS, n_bootstrap=1)["model_bundle"]
+            self.assertEqual(b["split_mode"], "temporal" if "study_id" in frame else "stratified_fallback")
+            self.assertEqual(b["leakage_guard"]["patient_level_split_verified"], "patient_id" in frame)
+
+    def test_repeated_random_split_balances_events_and_is_deterministic(self):
+        patients = generate_demo_cohort(100)
+        patients["lsa_restricted"] = (patients.index < 20).astype(int)
+        visits = pd.concat([patients, patients, patients], ignore_index=True)
+        def fit():
+            return fit_and_validate_model(visits, "lsa_restricted", DEFAULT_PREDICTORS,
+                                          split_mode="random", n_bootstrap=3, random_state=71)
+        first, second = fit(), fit()
+        self.assertEqual(first["model_bundle"], second["model_bundle"])
+        np.testing.assert_array_equal(first["p_test"], second["p_test"])
+        self.assertEqual((len(first["y_test"]), sum(first["y_test"])), (90, 18))
+
+    def test_recalibration_rejects_canonical_row_overlap_without_identifiers(self):
+        df = generate_demo_cohort(100)
+        reversed_rows = df.drop(columns="patient_id").iloc[::-1, ::-1].reset_index(drop=True)
+        reversed_rows["bi"] = reversed_rows.bi.astype(float)
+        unrelated = reversed_rows.assign(bi=reversed_rows.bi + 0.25)
+        for heldout in (reversed_rows, pd.concat([unrelated, reversed_rows.iloc[:1]]),
+                        unrelated.assign(patient_id=df.patient_id)):
+            with self.assertRaisesRegex(ValueError, "^validation_df overlaps with external_df; "
+                                        "provide strictly disjoint held-out records$"):
+                recalibrate_model_bundle(BUNDLE, df, method="intercept_only", validation_df=heldout)
+
+    def test_scenario_selection_is_independent_of_zero_delta(self):
+        bundle = deepcopy(BUNDLE)
+        bundle["selected_features"].remove("ssrs")
+        results = evaluate_input_scenarios(dict(FEATURES, bi=100), bundle)
+        by_name = {s["scenario"]: s for s in results["ranked_modifiable_levers"]}
+        for name, selected in (("bi_plus_10", True), ("ssrs_plus_10", False)):
+            self.assertEqual(by_name[name]["delta_modeled_risk"], 0)
+            self.assertIs(by_name[name]["selected_in_model"], selected)
+            self.assertEqual(by_name[name]["display_note"], "" if selected else "(not selected)")
+
+    def test_epv_note_matches_returned_counts(self):
+        result = estimate_sample_size()
+        self.assertEqual(result["min_sample_protocol_formula"], 376)
+        self.assertEqual(result["min_sample_minority_event_conservative"], 701)
+        for token in ("376", "701", "EPV=10", "Riley", "2020"):
+            self.assertIn(token, result["note"])
+        self.assertIn("200", estimate_sample_size(10, .5, attrition_rate=0)["note"])
+
     def test_partial_identifiers_raise_in_both_modeling_paths(self):
         df = generate_demo_cohort(100)
         for missing in (np.nan, "  "):
@@ -721,8 +820,12 @@ class AnalyticsTests(unittest.TestCase):
             bundle = fit_and_validate_model(frame, "lsa_restricted", DEFAULT_PREDICTORS, split_mode=mode,
                                             n_bootstrap=10)["model_bundle"]
         self.assertTrue(bundle["leakage_guard"]["patient_level_split_verified"])
-        self.assertEqual(len(seen), 2)
-        return frame.iloc[seen[0]], frame.iloc[seen[1]]
+        self.assertEqual(len(seen), 12)
+        outer_train, outer_test = seen[-2:]
+        for tr, va in zip(seen[:-2:2], seen[1:-2:2]):
+            self.assertEqual(set(tr) | set(va), set(outer_train))
+            self.assertFalse(set(frame.iloc[tr].patient_id) & set(frame.iloc[va].patient_id))
+        return frame.iloc[outer_train], frame.iloc[outer_test]
 
     def test_temporal_split_groups_by_earliest_enrollment_even_if_first_visit_outcome_is_missing(self):
         baseline = generate_demo_cohort(100, seed=2026)
@@ -746,7 +849,8 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual((len(train), len(test)), (210, 90))
 
     def test_heldout_calibration_matches_independent_probabilities_without_refitting_update(self):
-        df = shifted_cohort()
+        # All-null model rows with the same outcome are indistinguishable across cohorts.
+        df = shifted_cohort().dropna()
         update, heldout = df.iloc[:700], df.iloc[700:]
         for method in ("logistic_recalibration", "intercept_only"):
             with self.subTest(method=method):
@@ -764,12 +868,16 @@ class AnalyticsTests(unittest.TestCase):
                     self.assertEqual(metrics["n_samples"], len(heldout))
                     self.assertAlmostEqual(metrics["brier"], ((p - heldout.lsa_restricted) ** 2).mean())
                     self.assertAlmostEqual(metrics["auc"], roc_auc_score(heldout.lsa_restricted, p))
+                    self.assertAlmostEqual(metrics["eo_ratio"], p.sum() / heldout.lsa_restricted.sum())
+                    logits = np.log(p / (1 - p))
+                    self.assertAlmostEqual(expit(logits + metrics["citl"]).mean(), heldout.lsa_restricted.mean())
+                self.assertEqual(result["apparent_after_metrics"], result["after_metrics"])
 
     def test_heldout_evaluation_rejects_overlapping_patient_ids(self):
         cohort = shifted_cohort().assign(study_id=lambda frame: [f"P-{i}" for i in frame.index])
-        with self.assertRaisesRegex(ValueError, "share patient IDs"):
+        with self.assertRaisesRegex(ValueError, "validation_df overlaps with external_df"):
             recalibrate_model_bundle(BUNDLE, cohort.iloc[:701], validation_df=cohort.iloc[700:])
-        with self.assertRaisesRegex(ValueError, "separate held-out cohort"):
+        with self.assertRaisesRegex(ValueError, "validation_df overlaps with external_df"):
             recalibrate_model_bundle(BUNDLE, cohort[["bi", "lsa_restricted"]],
                                      validation_df=cohort[["bi", "lsa_restricted"]].copy())
 
@@ -913,9 +1021,21 @@ class APITests(unittest.TestCase):
             run_server(host="0.0.0.0", port=0, db_path=path)
         self.assertFalse(path.exists())
         # Keep the actual socket bind and shutdown. Stop before serving requests.
-        with patch.object(HTTPServer, "serve_forever", autospec=True) as serve:
-            run_server(host="0.0.0.0", port=0, db_path=path, demo_mode=False, allow_non_loopback=True)
-        server = serve.call_args.args[0]
+        with patch.object(HTTPServer, "serve_forever", autospec=True) as serve, patch.object(
+            HTTPServer, "server_bind", autospec=True, side_effect=HTTPServer.server_bind,
+        ) as bind:
+            try:
+                run_server(host="0.0.0.0", port=0, db_path=path, demo_mode=False, allow_non_loopback=True)
+            except PermissionError as exc:
+                # macOS sandbox can deny bind itself. Still require the real bind
+                # attempt with explicit opt-in and verify socket cleanup on denial.
+                if sys.platform != "darwin" or exc.errno != errno.EPERM or not bind.called:
+                    raise
+                serve.assert_not_called()
+                server = bind.call_args.args[0]
+            else:
+                server = serve.call_args.args[0]
+        bind.assert_called_once_with(server)
         self.assertEqual(server.server_address[0], "0.0.0.0")
         self.assertEqual(server.socket.fileno(), -1)
 
@@ -1167,6 +1287,19 @@ class APITests(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(found["logs"][0]["action"], "FEEDBACK_SUBMIT")
 
+    def test_demo_session_tags_new_http_visits_and_excludes_from_export(self):
+        nurse, researcher = self.login("nurse"), self.login("researcher")
+        payload = {"study_id": "NEW-99", "visit_date": "2026-06-10", "is_demo": False,
+                   "record": {"lsa_total": 66, "synthetic_demo": False}}
+        self.assertEqual(self.request("/api/patients/save", payload, token=nurse)[0], 200)
+        visit = self.state.repo.get_patient_trajectory("NEW-99", RESEARCHER)["visits"][0]
+        self.assertEqual(visit["is_demo"], 1)
+        self.assertTrue(visit["record"]["synthetic_demo"])
+        for suffix, size in (("", 0), ("?include_synthetic=true", 4)):
+            code, csv = self.request("/api/cohort/export-db" + suffix, method="GET", token=researcher)
+            self.assertEqual(code, 200)
+            self.assertEqual(pd.read_csv(StringIO(csv)).synthetic_demo.tolist(), [1]*size)
+
     def test_cohort_export_endpoint(self):
         path = "/api/cohort/export-db"
         self.assertEqual(self.request(path, method="GET", token=self.login("nurse"))[0], 403)
@@ -1194,13 +1327,38 @@ class APITests(unittest.TestCase):
                 self.assertIn("error", json.load(response))
 
     def test_real_http_handlers_forward_method_headers_and_download(self):
-        server = HTTPServer(("127.0.0.1", 0), make_handler(self.state))
-        worker = Thread(target=server.serve_forever)
-        worker.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(worker.join, 3)
-        self.addCleanup(server.shutdown)
-        url = f"http://127.0.0.1:{server.server_port}"
+        handler = make_handler(self.state)
+        try:
+            server = HTTPServer(("127.0.0.1", 0), handler)
+        except PermissionError as exc:
+            if sys.platform != "darwin" or exc.errno != errno.EPERM:
+                raise
+            # On hosts denying TCP bind, exercise the same urllib and HTTP
+            # handlers over connected kernel sockets without a listening port.
+            server = HTTPServer(("127.0.0.1", 0), handler, bind_and_activate=False)
+            self.addCleanup(server.server_close)
+
+            def connect(connection):
+                address = (connection.host, connection.port)
+                self.assertEqual(address, ("127.0.0.1", 80))
+                client, peer = socket.socketpair()
+                client.settimeout(connection.timeout)
+                worker = Thread(target=server.process_request, args=(peer, address))
+                worker.start()
+                self.addCleanup(worker.join, 3)
+                connection.sock = client
+
+            transport = patch.object(HTTPConnection, "connect", connect)
+            transport.start()
+            self.addCleanup(transport.stop)
+            url = "http://127.0.0.1"
+        else:
+            worker = Thread(target=server.serve_forever)
+            worker.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(worker.join, 3)
+            self.addCleanup(server.shutdown)
+            url = f"http://127.0.0.1:{server.server_port}"
         urlopen = build_opener(ProxyHandler({})).open
         with self.assertRaises(HTTPError) as caught:
             urlopen(url + "/api/patients", timeout=5)

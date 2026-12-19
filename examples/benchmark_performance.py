@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runtime scalability and LSA-C cutoff boundary sensitivity benchmark for SoftwareX."""
+"""Runtime scalability and LSA-C cutoff boundary sensitivity benchmark."""
 from __future__ import annotations
 import json
 import sys

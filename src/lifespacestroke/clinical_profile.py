@@ -96,7 +96,7 @@ def normalize_language(lang: Any) -> str:
 
 
 def generate_nursing_foci(profile: Dict[str, Any], lang: str = "zh") -> List[Dict[str, str]]:
-    """Generate structured, evidence-informed nursing follow-up foci (decision support only)."""
+    """An illustrative follow-up organization aid only (unvalidated heuristic; not clinical decision support or triage)."""
     lang = normalize_language(lang)
     p = profile["patient"]
     foci: List[Dict[str, str]] = []

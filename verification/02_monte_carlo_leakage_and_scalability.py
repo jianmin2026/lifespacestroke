@@ -4,7 +4,7 @@ sys.dont_write_bytecode=True
 root=Path(__file__).resolve().parent
 os.chdir(root)
 sys.path.insert(0,str(root.parent/'src'))
-os.environ.update(TMPDIR=str(root),MPLCONFIGDIR=str(root/'.mpl'),XDG_CACHE_HOME=str(root/'.cache'),OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1')
+os.environ.update(MPLCONFIGDIR=os.getenv('MPLCONFIGDIR', '/tmp/codex-mpl'),OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1')
 import matplotlib as mpl
 mpl.use("Agg")
 import numpy as np, pandas as pd, sklearn, scipy
@@ -12,7 +12,7 @@ import lifespacestroke as ls
 from lifespacestroke import prediction_model as pm
 from lifespacestroke.synthetic_cohort import generate_demo_cohort as demo
 from scipy.special import expit
-assert ls.__version__ in ('1.0.0', '1.0.1')
+assert ls.__version__ == '1.0.2'
 Y='lsa_restricted'
 P=list(pm.DEFAULT_PREDICTORS)
 def lp(b,d):
@@ -49,13 +49,15 @@ def naive(d,s):
     imp=pm.SimpleImputer(strategy='median')
     x=imp.fit_transform(d[f])
     z=pm.StandardScaler().fit_transform(x)
-    opts={'l1_ratios':(1.,),'use_legacy_attributes':False} if 'use_legacy_attributes' in pm.signature(pm.LogisticRegressionCV).parameters else {'penalty':'l1'}
-    w=abs(pm.LogisticRegressionCV(Cs=np.logspace(-2,1,20),cv=5,solver='liblinear',scoring='roc_auc',max_iter=2000,random_state=s,**opts).fit(z,y).coef_[0])
+    # Intentionally leak preprocessing and screening, but match the strict arm's solver and grid.
+    splits=pm.StratifiedKFold(5,shuffle=True,random_state=s).split(z,y)
+    c=pm._best_l1_c(((z[t],y[t],z[v],y[v]) for t,v in splits),s)
+    w=abs(pm._l1_model(c,s).fit(z,y).coef_[0])
     k=np.flatnonzero(w>.05)
     if len(k)<3:k=np.argsort(w)[::-1][:6]
     tr,te=pm.train_test_split(np.arange(len(d)),stratify=y,test_size=.3,random_state=s)
     sc=pm.StandardScaler().fit(x[tr][:,k])
-    lr=pm.LogisticRegression(C=10,max_iter=2000).fit(sc.transform(x[tr][:,k]),y[tr])
+    lr=pm.LogisticRegression(max_iter=2000,random_state=s,**pm._lr_reg(10)).fit(sc.transform(x[tr][:,k]),y[tr])
     a=lr.coef_[0]/sc.scale_
     names=[f[i] for i in k]
     return dict(selected_features=names,coefficients_raw=dict(zip(names,a.round(6))),
@@ -113,23 +115,48 @@ def run(i):
     s=20261248+100*i
     b=pm.fit_and_validate_model(demo(450,s),Y,P,n_bootstrap=1,random_state=s)['model_bundle']
     d=shift(s+1)
-    u,v=d.iloc[:225],d.iloc[225:]
+    # Group duplicate feature/outcome rows together without changing either
+    # cohort's size or event count. Keep every observation and record each swap.
+    columns=b['selected_features']+[Y]
+    keys=pd.util.hash_pandas_object(d[columns].astype(float),index=False)
+    unique=~keys.duplicated(keep=False)
+    update=np.arange(len(d))<225
+    swaps=[]
+    for j in d.index[~update & keys.isin(keys[update])]:
+        k=d.index[update & unique & d[Y].eq(d.at[j,Y])][-1]
+        update[j],update[k]=True,False
+        swaps.append(dict(rep=i,to_update=int(j),to_evaluation=int(k)))
+    u,v=d[update],d[~update]
+    assert len(u)==len(v)==225 and u[Y].sum()==d[Y].iloc[:225].sum()
     y=v[Y].values
     for m in ['transport','intercept_only','logistic_recalibration']:
         model=b if m=='transport' else pm.recalibrate_model_bundle(b,u,method=m,validation_df=v)['updated_bundle']
         l=lp(model,v)
         a=brentq(lambda a:expit(l+a).mean()-y.mean(),-100,100)
-        add('C',450,m,brier=np.mean((expit(l)-y)**2),abs_citl=abs(a),citl=a,slope=pm._calibration_fit(y,l)[1],eo=expit(l).sum()/y.sum())
-    return rows
+        # With a free calibration intercept, shifting every logit by the
+        # same constant cannot change slope. Avoid counting optimizer noise.
+        if m=='intercept_only':
+            assert model['coefficients_raw']==b['coefficients_raw']
+            assert np.ptp(l-transport_lp)<1e-12
+            slope=transport_slope
+        else:
+            slope=pm._calibration_fit(y,l)[1]
+            if m=='transport':
+                transport_lp,transport_slope=l,slope
+        add('C',450,m,brier=np.mean((expit(l)-y)**2),abs_citl=abs(a),citl=a,
+            slope=slope,abs_slope_err=abs(slope-1.),eo=expit(l).sum()/y.sum())
+    return rows,swaps
 
 def simulate():
     with ProcessPoolExecutor(4) as pool:
         rows=[]
-        for i,r in enumerate(pool.map(run,range(100))):
+        swaps=[]
+        for i,(r,changes) in enumerate(pool.map(run,range(100))):
+            swaps.extend(changes)
             rows.extend(r)
             if i%10==9:print(i+1,flush=True)
     pd.DataFrame(rows).to_csv('replicates.csv',index=False)
-if __name__=='__main__':simulate()
+    return swaps
 
 def bench():
     rows=[]
@@ -183,8 +210,8 @@ def pii():
     df.to_csv('pii_matrix.csv',index=False)
     return df.groupby('category').caught.agg(['size','sum','mean']).to_dict('index')
 
-def summarize():
-    df=pd.read_csv('replicates.csv')
+def summarize(swaps):
+    df=pd.read_csv('replicates.csv',float_precision='round_trip')
     summary=[]
     tests=[]
     for (study,n),g in df.groupby(['study','n']):
@@ -193,20 +220,33 @@ def summarize():
             x=g.pivot(index='rep',columns='method',values=metric)
             assert len(x)==100 and np.isfinite(x.values).all()
             def stats(v):
-                return dict(study=study,n=n,metric=metric,R=len(v),mean=v.mean(),sd=v.std(),median=v.median(),q1=v.quantile(.25),q3=v.quantile(.75))
+                return dict(study=study,n=n,metric=metric,R=len(v),mean=v.mean(),sd=v.std(),mc_se=v.std()/np.sqrt(len(v)),median=v.median(),q1=v.quantile(.25),q3=v.quantile(.75))
             for m in x:summary.append(dict(method=m,**stats(x[m])))
             for a,b in itertools.combinations(g.method.unique(),2):
                 diff=x[a]-x[b]
                 p=wilcoxon(diff,alternative='two-sided').pvalue if diff.ne(0).any() else 1.
-                tests.append(dict(first=a,second=b,p=p,**stats(diff)))
+                # Improvement means the second method has a strictly lower loss.
+                def loss(v):
+                    if metric.endswith('auc'):return -v
+                    if metric.endswith('slope') or metric=='eo':return abs(v-1)
+                    if metric in ('citl','optimism','underestimation'):return abs(v)
+                    return v
+                improved=loss(x[b])<loss(x[a])
+                count=int(improved.sum()) if metric!='residual_icc' else None
+                tests.append(dict(first=a,second=b,p=p,n_improved=count,
+                    pct_improved=100*count/len(diff) if count is not None else None,**stats(diff)))
     pd.DataFrame(summary).to_csv('summary.csv',index=False)
-    pd.DataFrame(tests).to_csv('paired_wilcoxon.csv',index=False)
-    result=dict(summary=summary,first_minus_second=tests,replicates=json.loads(df.to_json(orient='records',double_precision=15)),
-        benchmark=pd.read_csv('benchmark.csv').to_dict('records'),pii=pii(),
-        settings=dict(seed=20261218,external_A=5000,external_B_patients=1500,visits=3,update=225,evaluation=225,
+    pd.DataFrame(tests).astype({'n_improved':'Int64'}).to_csv('paired_wilcoxon.csv',index=False)
+    result=dict(summary=summary,first_minus_second=tests,replicates=df.astype(object).where(df.notna(),None).to_dict('records'),
+        benchmark=pd.read_csv('benchmark.csv',float_precision='round_trip').to_dict('records'),pii=pii(),
+        settings=dict(C_same_outcome_swaps_zero_based=swaps,
+        C_slope='Intercept-only updates preserve slope exactly (constant logit shift checked).',
+        improvement='Second vs first, strict inequalities. Higher AUC, closer to 1 for slope and E/O, closer to 0 for CITL and signed gaps, otherwise lower. Residual ICC is descriptive.',
+        seed=20261218,external_A=5000,external_B_patients=1500,visits=3,update=225,evaluation=225,
         batch='seven totals plus QC',sqlite='one trajectory, one transaction per insert, full read and audit',peak='separate tracemalloc run',p='two-sided unadjusted, all zero differences assigned 1'),
         versions=dict(python=sys.version,platform=platform.platform(),numpy=np.__version__,pandas=pd.__version__,scipy=scipy.__version__,sklearn=sklearn.__version__,lifespacestroke=ls.__version__))
     Path('simulation_and_scalability_results.json').write_text(json.dumps(result,indent=2,allow_nan=False))
 if __name__=='__main__':
+    swaps=simulate()
     bench()
-    summarize()
+    summarize(swaps)

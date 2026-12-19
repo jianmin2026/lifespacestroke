@@ -4,7 +4,7 @@ sys.dont_write_bytecode=True
 root=Path(__file__).resolve().parent
 os.chdir(root)
 sys.path.insert(0,str(root.parent/'src'))
-os.environ.update(TMPDIR=str(root),MPLCONFIGDIR=str(root/'.mpl'),XDG_CACHE_HOME=str(root/'.cache'),OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1')
+os.environ.update(MPLCONFIGDIR=os.getenv('MPLCONFIGDIR', '/tmp/codex-mpl'),OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1')
 import matplotlib as mpl
 mpl.use("Agg")
 import numpy as np, pandas as pd, sklearn, scipy
@@ -53,7 +53,7 @@ for sub,study,ns,methods,labels in [(A,'A',[250,450],['naive','strict'],['Naive'
     axes[0].set_ylabel('ROC AUC')
     sub.supxlabel('Test Δ = naive − strict (lifespacestroke)   ·   External N = 5,000' if study=='A' else 'Test Δ = row-level − grouped   ·   External N = 1,500 new patients',fontsize=10)
 title(C,'C    Recalibration after a 12-point LSA-C shift')
-for ax,col,t in zip(C.subplots(1,3),['brier','abs_citl','slope'],['Brier score','|Calibration intercept|','Calibration slope']):
+for ax,col,t in zip(C.subplots(1,3),['brier','abs_citl','slope'],['Brier score','|CITL|','Calibration slope']):
     for j,m in enumerate(['transport','intercept_only','logistic_recalibration']):
         box(ax,j,df[df.method==m][col].values,[red,blue,purple][j])
     ax.set_xticks([0,1,2],['U','I','L'])

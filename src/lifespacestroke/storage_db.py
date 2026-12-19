@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS visits (
     visit_date TEXT NOT NULL, visit_label TEXT NOT NULL, lsa_total REAL NOT NULL,
     lsa_restricted INTEGER NOT NULL, predicted_risk REAL NOT NULL, risk_tier TEXT NOT NULL,
     delta_lsa_prev REAL, alert_level TEXT NOT NULL, encrypted_payload BLOB NOT NULL,
-    recorded_by TEXT NOT NULL, created_at TEXT NOT NULL
+    recorded_by TEXT NOT NULL, created_at TEXT NOT NULL,
+    is_demo INTEGER NOT NULL DEFAULT 0 CHECK (is_demo IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS visits_timeline ON visits(study_id, visit_date, visit_id);
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -142,6 +143,9 @@ class ClinicalRepository:
     def _migrate_visit_aad(self) -> None:
         """Upgrade legacy date-bound records atomically, with no legacy fallback on reads."""
         with self._transaction(write=True) as conn:
+            if not any(row["name"] == "is_demo" for row in conn.execute("PRAGMA table_info(visits)")):
+                conn.execute("ALTER TABLE visits ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0 "
+                             "CHECK (is_demo IN (0, 1))")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == 1:
                 return
@@ -223,8 +227,34 @@ class ClinicalRepository:
 
     def verify_audit_chain(self) -> dict:
         with self._transaction() as conn:
-            rows = conn.execute("SELECT * FROM audit_log ORDER BY seq").fetchall()
-            counter = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'audit_log'").fetchone()
+            return self._verify_audit(conn)
+
+    @staticmethod
+    def verify_audit_file(db_path: str | Path) -> dict:
+        """Inspect a checkpointed database without creating keys, journals or WAL sidecars."""
+        path = Path(db_path).resolve(strict=True)
+        # mode=ro alone can create -shm and -wal. Immutable readers ignore WAL
+        # commits, so fail closed if a journal is present or the file changes.
+        def snapshot():
+            for suffix in ("-wal", "-journal"):
+                journal = Path(str(path) + suffix)
+                if journal.exists() and journal.stat().st_size:
+                    raise sqlite3.OperationalError("Close database writers and checkpoint before verification.")
+            info = path.stat()
+            return info.st_ino, info.st_size, info.st_mtime_ns
+
+        before = snapshot()
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            result = ClinicalRepository._verify_audit(conn)
+        if snapshot() != before:
+            raise sqlite3.OperationalError("Database changed during verification.")
+        return result
+
+    @staticmethod
+    def _verify_audit(conn: sqlite3.Connection) -> dict:
+        rows = conn.execute("SELECT * FROM audit_log ORDER BY seq").fetchall()
+        counter = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'audit_log'").fetchone()
         result = {
             "valid": True, "total_entries": len(rows), "broken_seq": None, "reason": None,
             "latest_hash": rows[-1]["entry_hash"] if rows else _GENESIS_HASH,
@@ -291,15 +321,19 @@ class ClinicalRepository:
 
     def save_assessment(
         self, study_id: str, visit_date: str, visit_label: str, record: dict, scored: dict,
-        profile: dict, risk: dict, actor: dict,
+        profile: dict, risk: dict, actor: dict, *, is_demo: bool = False,
     ) -> dict:
         with self._transaction(write=True) as conn:
-            return self._save_assessment(conn, study_id, visit_date, visit_label, record, scored, profile, risk, actor)
+            return self._save_assessment(conn, study_id, visit_date, visit_label, record, scored, profile,
+                                         risk, actor, is_demo=is_demo)
 
     def _save_assessment(
         self, conn: sqlite3.Connection, study_id: str, visit_date: str, visit_label: str, record: dict,
-        scored: dict, profile: dict, risk: dict, actor: dict,
+        scored: dict, profile: dict, risk: dict, actor: dict, *, is_demo: bool = False,
     ) -> dict:
+        is_demo = self.demo_mode or is_demo or bool(record.get("synthetic_demo"))
+        if is_demo:
+            record = {**record, "synthetic_demo": True}
         validate_study_id(study_id)
         validate_no_pii(record)
         validate_no_pii({"visit_label": visit_label, "scored": scored, "profile": profile, "risk": risk})
@@ -339,9 +373,9 @@ class ClinicalRepository:
         cursor = conn.execute(
             """INSERT INTO visits (study_id, visit_date, visit_label, lsa_total, lsa_restricted,
                 predicted_risk, risk_tier, delta_lsa_prev, alert_level, encrypted_payload,
-                recorded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                recorded_by, created_at, is_demo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (study_id, visit_date, visit_label, lsa, int(scored["restricted"]), probability,
-             risk["risk_tier"], delta, alert, b"", actor["username"], stamp),
+             risk["risk_tier"], delta, alert, b"", actor["username"], stamp, int(is_demo)),
         )
         visit_id = cursor.lastrowid
         payload = self.cipher.encrypt_json(
@@ -419,7 +453,7 @@ class ClinicalRepository:
                 if latest_only and study_id in records:
                     continue
                 visit = self.cipher.decrypt_json(row["encrypted_payload"], _visit_aad(row))
-                synthetic_demo = bool(visit["record"].get("synthetic_demo", False))
+                synthetic_demo = bool(row["is_demo"] or visit["record"].get("synthetic_demo", False))
                 if synthetic_demo and not include_synthetic:
                     continue
                 scored = visit["scored"]

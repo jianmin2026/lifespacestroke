@@ -13,10 +13,10 @@ from scipy.optimize import brentq
 from scipy.special import expit, logit
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import brier_score_loss, roc_auc_score, roc_curve
 from sklearn.model_selection import (
-    GridSearchCV, GroupShuffleSplit, StratifiedGroupKFold, StratifiedKFold, train_test_split,
+    GridSearchCV, ShuffleSplit, StratifiedShuffleSplit, StratifiedGroupKFold, StratifiedKFold, train_test_split,
 )
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -31,7 +31,7 @@ def estimate_sample_size(
     epv: float = 10.0,
     attrition_rate: float = 0.10,
 ) -> Dict[str, Any]:
-    """Calculate minimum cohort sample size using EPV + attrition (reproducing thesis protocol formula)."""
+    """Legacy EPV=10 heuristic with attrition (defaults: 376 by prevalence, 701 by minority class)."""
     if not (0.01 < prevalence < 0.99):
         raise ValueError("prevalence must lie in (0.01, 0.99)")
     limiting_prop = min(prevalence, 1.0 - prevalence)
@@ -45,8 +45,9 @@ def estimate_sample_size(
         "min_sample_protocol_formula": n_protocol_prevalence,
         "min_sample_minority_event_conservative": n_conservative_minority,
         "note": (
-            "Protocol formula N = (p*EPV/prevalence)/(1-attrition) gives 422 for p=22, prev=0.651; "
-            "minority-class EPV (non-events = 1-prev) is also reported per PROBAST guidance."
+            f"Legacy EPV={epv:g} heuristic, rounded up after attrition adjustment: "
+            f"{n_protocol_prevalence} by event prevalence and {n_conservative_minority} by minority class. "
+            "For definitive studies, use modern sample-size criteria from Riley et al. (2020)."
         ),
     }
 
@@ -242,9 +243,62 @@ def _validation_split(
         cut = int(round(len(order) * (1.0 - test_size)))
         return order[:cut], order[cut:]
     if repeated:
-        splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=random_state)
-        return next(splitter.split(work, y, groups))
+        # Stratify patients by their fraction of positive visits. Preserve the
+        # requested group count even when 1/test_size is not an integer.
+        ids, inverse = np.unique(groups, return_inverse=True)
+        rates = np.bincount(inverse, weights=y) / np.bincount(inverse)
+        strata = np.digitize(rates, [0.25, 0.75])
+        counts = np.unique(strata, return_counts=True)[1]
+        n_test = math.ceil(len(ids) * test_size)
+        can_stratify = counts.min() >= 2 and min(n_test, len(ids) - n_test) >= len(counts)
+        splitter = StratifiedShuffleSplit if can_stratify else ShuffleSplit
+        candidates = splitter(n_splits=32, test_size=test_size, random_state=random_state)
+
+        def partitions():
+            for _, heldout in candidates.split(ids, strata):
+                mask = np.isin(inverse, heldout)
+                yield row[~mask], row[mask]
+
+        def imbalance(pair):
+            tr, te = pair
+            return (min(np.unique(y[tr]).size, np.unique(y[te]).size) < 2,
+                    abs(y[tr].mean() - y[te].mean()) + abs(len(te) / len(y) - test_size))
+
+        return min(partitions(), key=imbalance)
     return train_test_split(row, test_size=test_size, stratify=y, random_state=random_state)
+
+
+def _l1_model(c: float, random_state: int) -> LogisticRegression:
+    penalty = signature(LogisticRegression).parameters.get("penalty")
+    options = ({"l1_ratio": 1.0} if penalty is None or penalty.default == "deprecated"
+               else {"penalty": "l1"})
+    return LogisticRegression(solver=_l1_solver(), max_iter=2000, random_state=random_state,
+                              **_lr_reg(c), **options)
+
+
+def _best_l1_c(folds, random_state: int) -> float:
+    """Maximize mean fold AUC, breaking ties in favor of stronger regularization."""
+    grid = np.logspace(-2, 1, 20)
+    scores = []
+    for train_x, train_y, valid_x, valid_y in folds:
+        scores.append([
+            roc_auc_score(valid_y, _l1_model(c, random_state).fit(train_x, train_y).decision_function(valid_x))
+            for c in grid
+        ])
+    return float(grid[np.argmax(np.mean(scores, axis=0))])
+
+
+def _preprocessor() -> Pipeline:
+    return Pipeline([
+        ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
+        ("scaler", StandardScaler()),
+    ])
+
+
+def _check_predictors(predictors: Sequence[str], outcome_col: str) -> None:
+    forbidden = {outcome_col, "lsa_total", "lsa_restricted", "lsa_restricted_lt60", "lsa_boundary_60"}
+    if forbidden.intersection(predictors):
+        raise ValueError("Specify clinical predictors independently of the outcome and LSA total.")
 
 
 def fit_and_validate_model(
@@ -262,6 +316,7 @@ def fit_and_validate_model(
 
     Imputers, scalers, and LASSO feature selectors are fitted only on the training split.
     """
+    _check_predictors(predictors, outcome_col)
     if split_mode not in {"temporal", "stratified", "random"}:
         raise ValueError("Unknown validation split mode.")
     if not 0 < test_size < 1 or n_bootstrap < 1:
@@ -272,10 +327,13 @@ def fit_and_validate_model(
     groups = all_groups[work.index] if all_groups is not None else None
     dates = None
     if split_mode == "temporal" and date_col and date_col in work:
-        dates = pd.to_datetime(df[date_col], format="mixed", errors="raise", utc=True)
+        dates = pd.to_datetime(df[date_col], format="mixed", errors="coerce", utc=True)
         if all_groups is not None:
             dates = dates.groupby(all_groups).transform("min")
         dates = dates.loc[work.index].reset_index(drop=True)
+    if split_mode == "temporal" and (dates is None or dates.isna().any() or dates.nunique() < 2):
+        dates = None
+        split_mode = "stratified_fallback"
     train, test = _validation_split(work, y, groups, dates, test_size, random_state)
     train_df, test_df = work.iloc[train], work.iloc[test]
     y_train, y_test = y[train], y[test]
@@ -288,16 +346,8 @@ def fit_and_validate_model(
     if len(feats) < 2:
         raise ValueError("Need at least 2 valid numeric predictors in the training split.")
     X_train_raw = train_df[feats].astype(float)
-    X_test_raw = test_df[feats].astype(float)
 
-    # Step 1: Fit imputer & scaler strictly on training data ONLY (zero leakage)
-    imputer = SimpleImputer(strategy="median")
-    X_train_imp = pd.DataFrame(imputer.fit_transform(X_train_raw), columns=feats, index=X_train_raw.index)
-    X_test_imp = pd.DataFrame(imputer.transform(X_test_raw), columns=feats, index=X_test_raw.index)
-
-    vifs = _compute_vif(X_train_imp)
-
-    # Step 2: Inside-train LASSO (L1 logistic CV) feature selection
+    # Reuse only transformations fitted on the current inner training fold across C values.
     cv = min(5, int(np.bincount(y_train).min()))
     if cv < 2:
         raise ValueError("Feature selection requires at least two training events and non-events.")
@@ -307,35 +357,30 @@ def fit_and_validate_model(
         cv_splits = None
         for n_splits in range(min(cv, np.unique(train_groups).size), 1, -1):
             splitter = StratifiedGroupKFold(n_splits, shuffle=True, random_state=random_state)
-            splits = list(splitter.split(X_train_imp, y_train, train_groups))
+            splits = list(splitter.split(X_train_raw, y_train, train_groups))
             if all(np.unique(y_train[tr]).size == np.unique(y_train[va]).size == 2 for tr, va in splits):
                 cv_splits = splits
                 break
         if cv_splits is None:
             raise ValueError("Insufficient class diversity across patient groups for feature selection.")
-        cv = cv_splits
-
-    parameters = signature(LogisticRegressionCV).parameters
-    penalty = parameters.get("penalty")
-    l1_options = (
-        {"l1_ratios": (1.0,)} if penalty is None or penalty.default == "deprecated" else {"penalty": "l1"}
-    )
-    if "use_legacy_attributes" in parameters and parameters["use_legacy_attributes"].default not in (False, "deprecated"):
-        l1_options["use_legacy_attributes"] = False
-    cs_grid = np.logspace(-2, 1, 20)
-    if "alphas" in parameters:
-        l1_options["alphas"] = 1.0 / cs_grid
     else:
-        l1_options["Cs"] = cs_grid
-    lasso_pipe = Pipeline([
-        ("scaler", StandardScaler()),
-        ("lasso", LogisticRegressionCV(
-            cv=cv, solver=_l1_solver(),
-            scoring="roc_auc", max_iter=2000, random_state=random_state, **l1_options,
-        )),
-    ])
-    lasso_pipe.fit(X_train_imp, y_train)
-    coefs_std = lasso_pipe.named_steps["lasso"].coef_[0]
+        splitter = StratifiedKFold(cv, shuffle=True, random_state=random_state)
+        cv_splits = splitter.split(X_train_raw, y_train)
+
+    def inner_folds():
+        for tr, va in cv_splits:
+            prep = _preprocessor()
+            tr_x = prep.fit_transform(X_train_raw.iloc[tr])
+            va_x = prep.transform(X_train_raw.iloc[va])
+            yield tr_x, y_train[tr], va_x, y_train[va]
+
+    best_c = _best_l1_c(inner_folds(), random_state)
+    prep = _preprocessor()
+    train_scaled = prep.fit_transform(X_train_raw)
+    imputer = prep.named_steps["imputer"]
+    X_train_imp = X_train_raw.fillna(dict(zip(feats, imputer.statistics_)))
+    vifs = _compute_vif(X_train_imp)
+    coefs_std = _l1_model(best_c, random_state).fit(train_scaled, y_train).coef_[0]
     selected = [f for f, c in zip(feats, coefs_std) if abs(c) > 0.05]
     if len(selected) < 3:
         top_idx = np.argsort(np.abs(coefs_std))[::-1][: min(6, len(feats))]
@@ -344,9 +389,10 @@ def fit_and_validate_model(
     # Step 3: Fit interpretable multivariable logistic regression on selected features (raw clinical units)
     scaler_sel = StandardScaler()
     X_tr_s = scaler_sel.fit_transform(X_train_imp[selected])
-    X_te_s = scaler_sel.transform(X_test_imp[selected])
-    final_lr = LogisticRegression(solver="lbfgs", max_iter=2000, **_lr_reg(10.0))
+    final_lr = LogisticRegression(solver="lbfgs", max_iter=2000, random_state=random_state, **_lr_reg(10.0))
     final_lr.fit(X_tr_s, y_train)
+    X_test_imp = pd.DataFrame(imputer.transform(test_df[feats].astype(float)), columns=feats)
+    X_te_s = scaler_sel.transform(X_test_imp[selected])
 
     # Convert standardized coefficients back to raw clinical units for transparent bedside equation & nomogram
     raw_coefs = final_lr.coef_[0] / scaler_sel.scale_
@@ -406,6 +452,7 @@ def fit_and_validate_model(
         "model_name": model_name,
         "outcome": outcome_col,
         "split_mode": split_mode,
+        "lasso_c": best_c,
         "n_train": int(len(y_train)),
         "events_train": int(y_train.sum()),
         "n_test": int(len(y_test)),
@@ -431,7 +478,10 @@ def fit_and_validate_model(
             "imputation_fit_on_train_only": True,
             "scaling_fit_on_train_only": True,
             "lasso_selection_fit_on_train_only": True,
-            "patient_level_split_verified": groups is not None,
+            "patient_level_split_verified": bool(
+                groups is not None and "patient_id" in work
+                and work.patient_id.astype("string").fillna("").str.strip().ne("").all()
+            ),
         },
     }
 
@@ -604,6 +654,12 @@ def _calibration_fit(y: np.ndarray, lp: np.ndarray) -> tuple[float | None, float
     return float(lr.intercept_[0]) - slope * center, slope
 
 
+def _citl(y: np.ndarray, lp: np.ndarray) -> float:
+    """Fit the calibration intercept with logit slope fixed at one."""
+    return float(brentq(lambda a: float(np.sum(expit(a + lp) - y)),
+                        -float(lp.max()) - 50, -float(lp.min()) + 50))
+
+
 def _recalibration_metrics(y: np.ndarray, lp: np.ndarray) -> Dict[str, Any]:
     p = expit(lp)
     intercept, slope = _calibration_fit(y, lp)
@@ -615,6 +671,8 @@ def _recalibration_metrics(y: np.ndarray, lp: np.ndarray) -> Dict[str, Any]:
         "calibration_slope": slope,
         "hosmer_lemeshow_chi2": hl_stat,
         "hosmer_lemeshow_p": hl_p,
+        "citl": _citl(y, lp),
+        "eo_ratio": float(p.sum() / y.sum()),
         "mean_predicted_risk": float(p.mean()),
         "observed_prevalence": float(y.mean()),
     }
@@ -632,6 +690,22 @@ def recalibrate_model_bundle(
         raise ValueError("Unknown recalibration method.")
     work, y = _binary_outcomes(external_df, outcome_col)
     features = list(model_bundle["selected_features"])
+    if validation_df is not None:
+        def identifiers(frame, key):
+            return {str(v).strip() for v in frame[key].dropna() if str(v).strip()}
+
+        def row_hashes(frame):
+            # Fixed column order, numeric types, signed zero and null representation.
+            values = frame.reindex(columns=[*features, outcome_col]).astype("float64")
+            values = values.mask(values == 0, 0.0).mask(values.isna(), np.nan)
+            return set(pd.util.hash_pandas_object(values, index=False))
+
+        shared_id = any(
+            identifiers(external_df, key) & identifiers(validation_df, key)
+            for key in ("study_id", "patient_id") if key in external_df and key in validation_df
+        )
+        if shared_id or row_hashes(external_df) & row_hashes(validation_df):
+            raise ValueError("validation_df overlaps with external_df; provide strictly disjoint held-out records")
     medians = {f: float(model_bundle["train_medians"][f]) for f in features}
     def logits(cohort: pd.DataFrame, bundle: dict) -> np.ndarray:
         X = cohort.reindex(columns=features).astype(float).fillna(medians).to_numpy()
@@ -652,10 +726,7 @@ def recalibrate_model_bundle(
     before = measure(y, lp, scope)
 
     if method == "intercept_only":
-        # The score equation is monotone and the bracket puts all fitted risks
-        # below/above the observed prevalence at its respective endpoints.
-        alpha = float(brentq(lambda a: float(np.sum(expit(a + lp) - y)),
-                             -float(lp.max()) - 50, -float(lp.min()) + 50))
+        alpha = before["citl"]
         beta = 1.0
     else:
         alpha, beta = before["calibration_intercept"], before["calibration_slope"]
@@ -674,14 +745,9 @@ def recalibrate_model_bundle(
         row["odds_ratio"] = round(math.exp(coefficient), 3)
     after = measure(y, logits(work, updated), scope)
     params = {"method": method, "alpha_intercept": alpha, "beta_slope": beta}
-    metrics = {"before_metrics": before, "after_metrics": after}
+    metrics = {"before_metrics": before, "after_metrics": after,
+               "apparent_before_metrics": before, "apparent_after_metrics": after}
     if validation_df is not None:
-        for identifier in ("study_id", "patient_id"):
-            if identifier in external_df and identifier in validation_df:
-                if set(external_df[identifier].dropna()) & set(validation_df[identifier].dropna()):
-                    raise ValueError("Recalibration update and held-out cohorts share patient IDs.")
-        if validation_df is external_df or validation_df.equals(external_df):
-            raise ValueError("Recalibration requires a separate held-out cohort.")
         validation, y_validation = _binary_outcomes(validation_df, outcome_col)
         scope = "heldout_evaluation_set"
         metrics["heldout_before_metrics"] = measure(y_validation, logits(validation, model_bundle), scope)
@@ -754,7 +820,8 @@ def benchmark_prediction_models(
         raise ValueError("Nested stratified benchmarking requires one row per patient.")
     features = list(predictors)
     baseline = list(baseline_predictors)
-    if not features or not baseline or outcome_col in features + baseline or "lsa_total" in features + baseline:
+    _check_predictors(features + baseline, outcome_col)
+    if not features or not baseline:
         raise ValueError("Specify clinical predictors independently of the outcome and LSA total.")
     X_full = work[features].astype(float)
     X_baseline = work[baseline].astype(float)
@@ -846,7 +913,10 @@ def evaluate_input_scenarios(
     model_bundle: Dict[str, Any],
     custom_modifications: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
-    """Compare modeled risks after bounded changes to clinical inputs."""
+    """Compare modeled risks after bounded changes to clinical inputs.
+
+    The deprecated simulate_rehab_interventions alias is retained for compatibility.
+    """
     baseline, raw_p_base = _individual_risk(patient_features, model_bundle)
     p_base = baseline["predicted_probability"]
     medians = model_bundle["train_medians"]
@@ -898,10 +968,12 @@ def evaluate_input_scenarios(
     targets = {
         feature: change(current[feature]) for feature, change in specifications.values() if feature in current
     }
-    individual = [
-        evaluate(name, {feature: targets[feature]} if feature in targets else {}, [name])
-        for name, (feature, _) in specifications.items()
-    ]
+    individual = []
+    for name, (feature, _) in specifications.items():
+        item = evaluate(name, {feature: targets[feature]} if feature in targets else {}, [name])
+        selected = feature in model_bundle["selected_features"]
+        item.update(selected_in_model=selected, display_note="" if selected else "(not selected)")
+        individual.append(item)
     custom = None
     locked = []
     if custom_modifications is not None:

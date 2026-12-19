@@ -96,7 +96,7 @@ def score_tug(seconds: float, cutoff: float = 15.0) -> Dict[str, Any]:
 
 
 def score_mmse(score: float, education: str) -> Dict[str, Any]:
-    """Evaluate MMSE (0-30) using Chinese education-stratified cutoffs (Katzman / Zhou)."""
+    """Chinese education-stratified MMSE cutoffs (Zhang et al. 1990 / Katzman et al. 1988: <=17 illiterate, <=20 primary, <=24 secondary+)"""
     v = _sanitize_number(score)
     if v is None or not (0.0 <= v <= 30.0):
         raise ValueError(f"MMSE score must be in [0, 30]: {score}")

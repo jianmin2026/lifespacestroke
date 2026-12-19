@@ -4,7 +4,7 @@ sys.dont_write_bytecode=True
 root=Path(__file__).resolve().parent
 os.chdir(root)
 sys.path.insert(0,str(root.parent/'src'))
-os.environ.update(TMPDIR=str(root),MPLCONFIGDIR=str(root/'.mpl'),XDG_CACHE_HOME=str(root/'.cache'),OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1')
+os.environ.update(MPLCONFIGDIR=os.getenv('MPLCONFIGDIR', '/tmp/codex-mpl'),OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1')
 import matplotlib as mpl
 mpl.use("Agg")
 import numpy as np, pandas as pd, sklearn, scipy
@@ -12,7 +12,7 @@ import lifespacestroke as ls
 from lifespacestroke import prediction_model as pm
 from lifespacestroke.synthetic_cohort import generate_demo_cohort as demo
 from scipy.special import expit
-assert ls.__version__ in ('1.0.0', '1.0.1')
+assert ls.__version__ == '1.0.2'
 Y='lsa_restricted'
 P=list(pm.DEFAULT_PREDICTORS)
 def lp(b,d):
@@ -109,4 +109,5 @@ pd.DataFrame(pairs).to_csv('probability_pairs.csv',index=False)
 pd.DataFrame(results).to_csv('cross_engine_table.csv',index=False)
 Path('cross_engine_verification.json').write_text(json.dumps(dict(seed=20261218,R=version,sklearn=sklearn.__version__,package=ls.__version__,qc=batch['qc'],results=results,
     exact='numeric equality including matched missing masks',prob='six-decimal exported coefficients',equation='unrounded alpha + beta * lp',slope_penalty_C=1e6),indent=2,allow_nan=False))
+assert len(results) == 57
 assert all(v['passed'] for v in results),[v for v in results if not v['passed']]

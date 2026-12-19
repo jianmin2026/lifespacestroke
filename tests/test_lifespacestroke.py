@@ -206,7 +206,10 @@ class TestClinicalWorkflowAndPrediction(unittest.TestCase):
                 ],
             },
         }
-        code, body, _ = handle_api_request("/api/evaluate", payload)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        isolated = AppState(db_path=Path(tmp.name) / "offline.db", demo_mode=False)
+        code, body, _ = handle_api_request("/api/evaluate", payload, state=isolated)
         self.assertEqual(code, 200)
         out = json.loads(body.decode())
         self.assertEqual(out["profile"]["patient"]["lsa_total"], 23.0)
@@ -215,7 +218,7 @@ class TestClinicalWorkflowAndPrediction(unittest.TestCase):
         self.assertEqual(out["profile"]["patient"]["mfes_outdoor_mean"], 4.5)
         self.assertIn("predicted_probability", out["risk"])
 
-        code, html_bytes, _ = handle_api_request("/api/report", payload)
+        code, html_bytes, _ = handle_api_request("/api/report", payload, state=isolated)
         self.assertEqual(code, 200)
         self.assertIn("WEB-1", html_bytes.decode("utf-8"))
 

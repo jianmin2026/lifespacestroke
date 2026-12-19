@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lifespacestroke"
-version = "1.0.1"
+version = "1.0.2"
 description = "Open-source offline clinical assessment, Webber conical profiling, and leakage-controlled risk prediction toolkit for post-stroke life-space mobility"
 readme = "README.md"
 license = "MIT"

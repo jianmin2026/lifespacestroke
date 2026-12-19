@@ -597,6 +597,27 @@ console.log(JSON.stringify({
         self.assertEqual(out["biSyncedOnOpen"], 75)
         self.assertTrue(out["biHasActiveOnOpen"])
 
+    def test_verify_audit_rejects_missing_path_without_creating_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "missing" / "clinical.db"
+            with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as exc:
+                cli_main(["verify-audit", "--db", str(db)])
+            self.assertNotEqual(exc.exception.code, 0)
+            self.assertIn("Database file not found", error.getvalue())
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_verify_audit_reads_without_key_or_sidecar_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "audit #1?.db"
+            repo = ClinicalRepository(db, master_key=bytes(range(32)))
+            repo.append_audit("tester", "admin", "TEST", "record", "ONE")
+            before = db.read_bytes(), db.stat().st_mtime_ns
+            with redirect_stdout(io.StringIO()) as output:
+                cli_main(["verify-audit", "--db", str(db)])
+            self.assertEqual(json.loads(output.getvalue())["total_entries"], 1)
+            self.assertEqual((db.read_bytes(), db.stat().st_mtime_ns), before)
+            self.assertEqual(list(Path(tmp).iterdir()), [db])
+
     def test_cli_benchmark_recalibrate_simulate_and_audit(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -690,8 +711,8 @@ console.log(JSON.stringify({
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             update, heldout = root / "update.csv", root / "heldout.csv"
-            update.write_text("age,lsa_restricted\n60,0\n75,1\n")
-            heldout.write_text("age,lsa_restricted\n65,0\n67,1\n73,1\n")
+            update.write_text("age,bi,lsa_restricted\n60,90,0\n75,55,1\n")
+            heldout.write_text("age,bi,lsa_restricted\n65,85,0\n67,65,1\n73,45,1\n")
             with redirect_stdout(io.StringIO()) as output:
                 cli_main(["recalibrate", "--method", "intercept_only", "--external", str(update),
                           "--validation", str(heldout), "--out-model", str(root / "updated.json")])

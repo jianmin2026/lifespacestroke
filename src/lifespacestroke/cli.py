@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
+import sqlite3
 import sys
 from pathlib import Path
 import pandas as pd
@@ -213,8 +215,13 @@ def _run(argv):
         res = evaluate_input_scenarios(patient, bundle, custom or None)
         print(json.dumps(res, indent=2, ensure_ascii=False))
     elif args.cmd == "verify-audit":
-        repo = ClinicalRepository(args.db)
-        status = repo.verify_audit_chain()
+        args.db = os.path.expanduser(args.db)
+        if not os.path.isfile(args.db):
+            p_audit.error(f"Database file not found: {args.db}")
+        try:
+            status = ClinicalRepository.verify_audit_file(args.db)
+        except (OSError, sqlite3.Error) as exc:
+            p_audit.error(f"Cannot verify audit database: {exc}")
         print(json.dumps(status, indent=2, ensure_ascii=False))
         if not status["valid"]:
             sys.exit(1)

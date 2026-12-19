@@ -4,7 +4,7 @@ Use this dictionary when preparing hospital follow-up spreadsheets (CSV, UTF-8) 
 
 | Column Name | Type / Range | Description & Coding |
 |---|---|---|
-| `patient_id` | string | De-identified study ID (e.g., `HOSP-001`) |
+| `patient_id` | string | Pseudonymous ASCII study ID (e.g., `HOSP-001`) |
 | `enrollment_date` | `YYYY-MM-DD` | Outpatient/home-visit assessment date (used for temporal 7:3 validation) |
 | `age` | numeric (`>=60`) | Age in years |
 | `sex_male` | binary (`0/1`) | `1` = Male, `0` = Female |
@@ -20,11 +20,11 @@ Use this dictionary when preparing hospital follow-up spreadsheets (CSV, UTF-8) 
 | `comorbidity_count` | integer (`>=0`) | Count of chronic comorbidities (hypertension, diabetes, CHD, arthritis, etc.) |
 | `fall_history_1yr` | binary (`0/1`) | `1` = fall within past 12 months, `0` = none |
 | `bmi` | numeric | Body mass index (kg/m²) |
-| `bi` | numeric (`0–100`) | Barthel Index total score |
+| `bi` | numeric (`0–100`) | Barthel Index total score (`<100` flagged as any dependence across mild 61–99, moderate 41–60, and severe ≤40 tiers) |
 | `tug` | numeric (seconds) | Timed Up-and-Go test (`>=15.0` flagged as impaired/high fall risk) |
 | `mmse` | numeric (`0–30`) | Mini-Mental State Examination total score |
 | `gds15` | numeric (`0–15`) | 15-item Geriatric Depression Scale total score (`>=5` positive screen) |
 | `mfes` | numeric (`0–10`) | 14-item Modified Falls Efficacy Scale mean score (`<8.0` fear of falling) |
 | `ssrs` | numeric (`12–66`) | Social Support Rating Scale total score (`<=22` low support) |
 | `lsa_total` | numeric (`0–120`) | Composite LSA-C score (or supply item columns `ls1_reached, ls1_freq, ls1_ind ... ls5_ind`) |
-| `lsa_restricted` | binary (`0/1`) | Optional pre-computed outcome (`1` if `lsa_total <= 60`); automatically derived if omitted |
+| `lsa_restricted` | binary (`0/1`) | Binary outcome (`1` if `lsa_total <= 60`); automatically derived during `batch-score`, required as an input column for `benchmark` |

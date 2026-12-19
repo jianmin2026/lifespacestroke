@@ -252,7 +252,7 @@ def _handle_stateful(
         risk = predict_individual_risk(_patient_to_model_features(scored), get_active_model(state))
         return _json_response(repo.save_assessment(
             study_id, payload.get("visit_date"), payload.get("visit_label", "Follow-up"),
-            record, scored, build_webber_profile(scored), risk, actor,
+            record, scored, build_webber_profile(scored), risk, actor, is_demo=state.demo_mode,
         ))
     if path == "/api/patients":
         return _json_response({"patients": repo.list_patients(actor, int(payload.get("limit", 100)))})

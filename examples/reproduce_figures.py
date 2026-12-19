@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce all figures, synthetic demonstration metrics, and artifacts for the manuscript manuscript."""
+"""Reproduce all figures, synthetic demonstration metrics, and artifacts for the manuscript."""
 from __future__ import annotations
 import argparse
 import json
@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 import numpy as np
 from scipy.special import expit
-import matplotlib
-matplotlib.use("Agg")
+import matplotlib as mpl
+mpl.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
 
@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from lifespacestroke import (
+    __version__ as bundle_version,
     score_patient_record,
     build_webber_profile,
     render_clinical_report_html,
@@ -50,7 +51,7 @@ def draw_architecture_figure(out_path: Path):
         if label:
             ax.text((x1 + x2) / 2 + dx, (y1 + y2) / 2 + dy, label, ha=ha, va="center", fontsize=6.6, color="#4A606D", style="italic")
 
-    ax.text(50, 50.4, "lifespacestroke v1.0.1 — Software Components, Data Flow, and Local Trust Boundary",
+    ax.text(50, 50.4, "lifespacestroke v1.0.2 — Software Components, Data Flow, and Local Trust Boundary",
             ha="center", va="top", fontsize=10.6, fontweight="bold", color="#0F2942")
 
     # Dashed local-host trust boundary
@@ -61,7 +62,7 @@ def draw_architecture_figure(out_path: Path):
             ha="left", va="top", fontsize=7.2, color="#526675", fontweight="bold")
 
     box(2.5, 26.5, 27.2, 16.5, "1. Tablet Web Interface",
-        "Four-step follow-up UI (PWA)\nTUG timer & scale checklists\nLSA-C rings & scenario sliders\nLongitudinal trajectory view",
+        "Four-step browser UI (manifest)\nTUG timer & scale checklists\nLSA-C rings & scenario sliders\nLongitudinal trajectory view",
         fc="#EBF5F8", ec="#0D5C75")
 
     box(36.4, 26.5, 27.2, 16.5, "2. Scoring & Profile Core",
@@ -79,7 +80,7 @@ def draw_architecture_figure(out_path: Path):
         fc="#EEF7F1", ec="#1D7044", title_c="#144D2F")
 
     box(66.0, 4.2, 31.5, 16.5, "5. Export & Verification",
-        "De-identified cohort CSV export\nAudit-chain verifier (CLI/API)\nAutomated unittest suite & CI\nSynthetic demo container",
+        "Pseudonymized CSV cohort export\nAudit-chain verifier (CLI/API)\nAutomated test suite & CI\nSynthetic demo container",
         fc="#FFF9EC", ec="#B45309", title_c="#7C3806")
 
     arrow(30.3, 34.7, 35.8, 34.7, "JSON", dy=1.6)
@@ -214,8 +215,8 @@ def draw_advanced_validation_panel(
     ax.set_xlim(0, max(24.0, max_d * 1.85))
     for idx, s in enumerate(ordered_sc):
         dp = s["delta_modeled_risk_pp"]
-        if abs(dp) < 0.05:
-            lbl = "Δ 0.0 pp (not selected)"
+        if s.get("selected_in_model") is False:
+            lbl = f"Δ 0.0 pp {s['display_note']}"
         else:
             lbl = f"Δ {dp:+.1f} pp (→{s['simulated_probability']*100:.1f}%)"
         ax.text(max(0.0, s["risk_reduction_pp"]) + 0.55, idx, lbl,
@@ -265,7 +266,7 @@ def draw_graphical_abstract(out_path: Path, bench_penalized: dict, recal: dict):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--outdir", type=Path, default=ROOT / "reproduced_outputs")
+    parser.add_argument("--outdir", "--out-dir", type=Path, default=ROOT / "reproduced_outputs")
     outdir = parser.parse_args(argv).outdir
     outdir.mkdir(parents=True, exist_ok=True)
 
@@ -322,6 +323,7 @@ def main(argv=None):
     (outdir / "Example_Nursing_Followup_Report_ZH.html").write_text(html_report, encoding="utf-8")
 
     summary = {
+        "package": bundle_version,
         "cohort_n": len(df),
         "cohort_restricted_n": int(df["lsa_restricted"].sum()),
         "cohort_restricted_pct": round(float(df["lsa_restricted"].mean() * 100), 2),
