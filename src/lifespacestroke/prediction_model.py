@@ -310,10 +310,15 @@ def fit_and_validate_model(
     )
     if "use_legacy_attributes" in parameters:
         l1_options["use_legacy_attributes"] = False
+    cs_grid = np.logspace(-2, 1, 20)
+    if "alphas" in parameters:
+        l1_options["alphas"] = 1.0 / cs_grid
+    else:
+        l1_options["Cs"] = cs_grid
     lasso_pipe = Pipeline([
         ("scaler", StandardScaler()),
         ("lasso", LogisticRegressionCV(
-            Cs=np.logspace(-2, 1, 20), cv=cv, solver="liblinear",
+            cv=cv, solver="liblinear",
             scoring="roc_auc", max_iter=2000, random_state=random_state, **l1_options,
         )),
     ])
