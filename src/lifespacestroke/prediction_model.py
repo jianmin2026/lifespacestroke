@@ -155,10 +155,17 @@ def _hosmer_lemeshow(y_true: np.ndarray, y_prob: np.ndarray, g: int = 10) -> Tup
     return round(float(stat), 3), round(float(stats.chi2.sf(stat, df)), 4)
 
 
+def _lr_reg(c_value: float) -> Dict[str, float]:
+    """Return alpha=1/C on scikit-learn>=1.10 and C on earlier versions."""
+    if "alpha" in signature(LogisticRegression).parameters:
+        return {"alpha": 1.0 / float(c_value)}
+    return {"C": float(c_value)}
+
+
 def _calibration_slope_intercept(y_true: np.ndarray, y_prob: np.ndarray) -> Tuple[float, float]:
     p_clip = np.clip(y_prob, 1e-6, 1.0 - 1e-6)
     lp = np.log(p_clip / (1.0 - p_clip)).reshape(-1, 1)
-    lr = LogisticRegression(C=1e6, solver="lbfgs")
+    lr = LogisticRegression(solver="lbfgs", **_lr_reg(1e6))
     lr.fit(lp, y_true)
     return round(float(lr.intercept_[0]), 3), round(float(lr.coef_[0][0]), 3)
 
@@ -308,7 +315,7 @@ def fit_and_validate_model(
     l1_options = (
         {"l1_ratios": (1.0,)} if penalty is None or penalty.default == "deprecated" else {"penalty": "l1"}
     )
-    if "use_legacy_attributes" in parameters:
+    if "use_legacy_attributes" in parameters and parameters["use_legacy_attributes"].default not in (False, "deprecated"):
         l1_options["use_legacy_attributes"] = False
     cs_grid = np.logspace(-2, 1, 20)
     if "alphas" in parameters:
@@ -333,7 +340,7 @@ def fit_and_validate_model(
     scaler_sel = StandardScaler()
     X_tr_s = scaler_sel.fit_transform(X_train_imp[selected])
     X_te_s = scaler_sel.transform(X_test_imp[selected])
-    final_lr = LogisticRegression(C=10.0, solver="lbfgs", max_iter=2000)
+    final_lr = LogisticRegression(solver="lbfgs", max_iter=2000, **_lr_reg(10.0))
     final_lr.fit(X_tr_s, y_train)
 
     # Convert standardized coefficients back to raw clinical units for transparent bedside equation & nomogram
@@ -586,7 +593,7 @@ def _calibration_fit(y: np.ndarray, lp: np.ndarray) -> tuple[float | None, float
         return None, None
     # Center/scale the optimizer inputs, preserving the C=1e6 penalty on the raw slope.
     center, scale = float(lp.mean()), float(lp.std())
-    lr = LogisticRegression(C=1e6 * scale**2, max_iter=2000, tol=1e-10)
+    lr = LogisticRegression(max_iter=2000, tol=1e-10, **_lr_reg(1e6 * scale**2))
     lr.fit(((lp - center) / scale).reshape(-1, 1), y)
     slope = float(lr.coef_[0, 0]) / scale
     return float(lr.intercept_[0]) - slope * center, slope
@@ -689,14 +696,20 @@ def _benchmark_estimators(random_state: int) -> dict:
         ])
 
     logistic = LogisticRegression(solver="liblinear", max_iter=3000, random_state=random_state)
-    penalty = signature(LogisticRegression).parameters.get("penalty")
+    lr_params = signature(LogisticRegression).parameters
+    penalty = lr_params.get("penalty")
     regularization = (
         {"model__l1_ratio": [0.0, 1.0]} if penalty is None or penalty.default == "deprecated"
         else {"model__penalty": ["l2", "l1"]}
     )
+    c_grid = [0.03, 0.1, 0.3, 1.0, 3.0]
+    strength_grid = (
+        {"model__alpha": [1.0 / c for c in c_grid]} if "alpha" in lr_params
+        else {"model__C": c_grid}
+    )
     return {
         "baseline_logistic": (pipeline(LogisticRegression(max_iter=2000)), {}),
-        "penalized_logistic": (pipeline(logistic), {"model__C": [0.03, 0.1, 0.3, 1.0, 3.0], **regularization}),
+        "penalized_logistic": (pipeline(logistic), {**strength_grid, **regularization}),
         "random_forest": (
             pipeline(RandomForestClassifier(n_estimators=120, random_state=random_state)),
             {"model__max_depth": [4, 7], "model__min_samples_leaf": [5, 10]},
